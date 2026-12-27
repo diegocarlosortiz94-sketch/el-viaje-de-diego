@@ -1,5 +1,7 @@
 import * as db from './db.js';
 import { zip, unzip } from './zip.js';
+import * as drive from './drive.js';
+import { syncOnce } from './sync.js';
 import { FULL, reframe, cover, closest } from './geo.js';
 
 /* ───────── Utilidades ───────── */
@@ -31,6 +33,7 @@ const ICONS = {
   copy: 'M8 8h12v12H8zM16 8V4H4v12h4', up: 'M12 19V5M6 11l6-6 6 6', down: 'M12 5v14M6 13l6 6 6-6',
   left: 'M4 6h16M4 12h10M4 18h13', center: 'M4 6h16M7 12h10M5 18h14', right: 'M4 6h16M10 12h10M7 18h13',
   crop: 'M7 3v14h14M3 7h14v14', fill: 'M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5',
+  cloud: 'M7 18a4 4 0 0 1-.5-8A6 6 0 0 1 18 9.500a4.200 4.200 0 0 1-.5 8.500z',
   play: 'M8 5l11 7-11 7z', zoomin: 'M12 7v10M7 12h10', zoomout: 'M7 12h10',
 };
 function icon(name) {
@@ -84,7 +87,7 @@ async function askText(title, label, value = '', ok = 'Guardar') {
 const A4 = [794, 1123];
 const S = { sections: new Map(), pages: new Map(), last: null };
 const byOrder = (a, b) => a.order - b.order || a.created - b.created;
-const sections = () => [...S.sections.values()].filter(s => !s.trashedAt).sort(byOrder);
+const sections = () => [...S.sections.values()].filter(s => !s.trashedAt && coverOf(s.id)).sort(byOrder);
 const pagesOf = id => [...S.pages.values()].filter(p => p.sectionId === id && !p.cover && !p.trashedAt).sort(byOrder);
 const coverOf = id => [...S.pages.values()].find(p => p.sectionId === id && p.cover);
 // La portada principal es una sola y tiene un id fijo, igual en todos los dispositivos
@@ -92,8 +95,10 @@ const MAIN = { id: 'main', name: 'El viaje de Diego' };
 const sectionOf = p => p.sectionId === MAIN.id ? MAIN : S.sections.get(p.sectionId);
 const sizeOf = p => p.orient === 'h' ? [A4[1], A4[0]] : A4;
 
-async function savePage(p) { p.updated = Date.now(); await db.savePage(clone(p)); }
-async function saveSection(s) { s.updated = Date.now(); await db.put('sections', clone(s)); }
+// savePage: cambios de lugar. saveContent: cambios en lo escrito o puesto en la hoja.
+async function savePage(p) { p.updated = Date.now(); await db.savePage(clone(p)); scheduleSync(); }
+async function saveContent(p) { p.edited = Date.now(); await savePage(p); }
+async function saveSection(s) { s.updated = Date.now(); await db.put('sections', clone(s)); scheduleSync(); }
 
 const blankPage = (sectionId, orient, cover) => ({
     id: uid(), sectionId, cover, orient, bg: { color: '#ffffff', media: null }, items: [], removed: [], notes: [],
@@ -102,7 +107,7 @@ const blankPage = (sectionId, orient, cover) => ({
 async function newPage(sectionId, orient, cover = false) {
   const p = blankPage(sectionId, orient, cover);
   S.pages.set(p.id, p);
-  await savePage(p);
+  await saveContent(p);
   return p;
 }
 async function newSection(name) {
@@ -116,7 +121,10 @@ async function newSection(name) {
 // Fotos y videos: se guarda el original y, en fotos grandes, una versión ligera para mostrar.
 const urls = new Map();
 function mediaURL(id) {
-  if (!urls.has(id)) urls.set(id, db.get('media', id).then(m => m && { url: URL.createObjectURL(m.view || m.blob), video: m.type.startsWith('video/') }));
+  if (!urls.has(id)) urls.set(id, ensureMedia(id).then(m => {
+    if (!m) { urls.delete(id); return null; }
+    return { url: URL.createObjectURL(m.view || m.blob), video: m.type.startsWith('video/') };
+  }));
   return urls.get(id);
 }
 async function lightView(blob, bmp) {
@@ -190,7 +198,7 @@ function drawItem(it, live) {
     return el;
   }
   mediaURL(it.media).then(m => {
-    if (!m) return el.append(h('div', { class: 'missing' }, 'Archivo no disponible'));
+    if (!m) return el.append(h('div', { class: 'missing' }, 'Falta descargarlo de Drive'));
     if (!m.video) { el.append(h('div', { class: 'clip' }, h('img', { src: m.url, alt: '', draggable: false }))); return place(el, it); }
     const loop = live && it.loop;
     const v = h('video', { src: m.url + (loop ? '' : '#t=0.1'), playsInline: true, preload: 'metadata', muted: !live || loop, loop });
@@ -331,7 +339,7 @@ function home() {
     h('div', { class: 'label' }, main.sealedAt && icon('seal'), h('span', { class: 'soft small' }, main.sealedAt ? 'Portada principal' : 'Portada principal: toca para editarla')));
   return h('div', { class: 'wrap' },
     h('header', { class: 'top' }, h('h1', { class: 'grow' }, 'El viaje de Diego'),
-      list.length > 0 && btn('plus', 'Añadir sección', addSection, { class: 'line', short: true }),
+      syncBtn(), list.length > 0 && btn('plus', 'Añadir sección', addSection, { class: 'line', short: true }),
       btn('chest', 'Baúl', () => go('#/baul'), { iconOnly: true }),
       btn('gear', 'Ajustes', settings, { iconOnly: true })),
     h('div', { class: 'home' }, mainCard, list.length ? grid : h('div', { class: 'empty' },
@@ -369,7 +377,7 @@ function pageMenu(p) {
       p.orient = p.orient === 'v' ? 'h' : 'v';
       const [w, hh] = sizeOf(p);
       p.items.forEach(it => { it.x = clamp(it.x, 40 - it.w, w - 60); it.y = clamp(it.y, 0, hh - 60); });
-      await savePage(p);
+      await saveContent(p);
       render();
     }, 'copy'],
     i > 0 && ['Mover antes', () => shift(S.pages, savePage, list, p, -1), 'back'],
@@ -404,7 +412,7 @@ function sectionView(s) {
   sortable(grid, async ids => { await reorder(S.pages, savePage, ids); render(); });
   return h('div', { class: 'wrap' },
     h('header', { class: 'top' }, btn('back', 'Volver a las secciones', () => go('#/'), { iconOnly: true }),
-      h('h1', { class: 'grow' }, s.name), btn('dots', 'Opciones de la sección', () => sectionMenu(s), { iconOnly: true })),
+      h('h1', { class: 'grow' }, s.name), syncBtn(), btn('dots', 'Opciones de la sección', () => sectionMenu(s), { iconOnly: true })),
     grid, fab(s.id));
 }
 
@@ -415,14 +423,15 @@ function chest() {
     h('div', { class: 'label' }, h('span', {}, name, h('br'), h('span', { class: 'soft small' }, date(when)))),
     btn(null, 'Devolver', async () => { await fn(); toast('Devuelto al cuaderno.'); render(); }, { class: 'line' })) });
 
-  for (const s of S.sections.values()) if (s.trashedAt)
+  for (const s of S.sections.values()) if (s.trashedAt && coverOf(s.id))
     back(thumb(coverOf(s.id)), 'Sección: ' + s.name, s.trashedAt, async () => { s.trashedAt = null; await saveSection(s); });
 
   for (const p of S.pages.values()) {
     const s = sectionOf(p);
     if (!s || s.trashedAt) continue;
-    if (p.trashedAt) back(thumb(p), 'Página de ' + s.name, p.trashedAt, async () => {
-      p.order = Math.max(-1, ...pagesOf(s.id).map(x => x.order)) + 1;
+    if (p.trashedAt) back(thumb(p), s === MAIN ? 'Portada principal anterior' : 'Página de ' + s.name, p.trashedAt, async () => {
+      if (s === MAIN) p.sectionId = (sections()[0] || await newSection('Recuperado')).id;
+      p.order = Math.max(-1, ...pagesOf(p.sectionId).map(x => x.order)) + 1;
       p.trashedAt = null;
       await savePage(p);
     });
@@ -449,8 +458,8 @@ function chest() {
           // La página sellada no se toca: se recuerda aparte que esto ya se devolvió
           S.returned.push(r.item.id);
           await db.put('meta', { id: 'returned', list: S.returned });
-        } else { p.removed = p.removed.filter(x => x !== r); await savePage(p); }
-        await savePage(target);
+        } else { p.removed = p.removed.filter(x => x !== r); await saveContent(p); }
+        await saveContent(target);
       });
       if (S.returned.includes(r.item.id)) cards.pop();
     }
@@ -488,7 +497,7 @@ function pageView(page) {
     if (!timer) return;
     clearTimeout(timer);
     timer = null;
-    try { await savePage(page); if (!timer) status.textContent = 'Guardado'; }
+    try { await saveContent(page); if (!timer) status.textContent = 'Guardado'; }
     catch (e) { status.textContent = 'Sin guardar'; fail(e); }
   };
   const changed = () => {
@@ -959,7 +968,7 @@ function pageView(page) {
     if (!ok) return;
     await flush();
     page.sealedAt = Date.now();
-    try { await savePage(page); } catch (e) { page.sealedAt = null; throw e; }
+    try { await saveContent(page); } catch (e) { page.sealedAt = null; throw e; }
     toast('Página sellada.');
     render();
   }
@@ -1014,6 +1023,8 @@ function pageView(page) {
   };
   leave = close;
   close.flush = flush;
+  close.id = page.id;
+  close.busy = () => !!(timer || typing || sel || $('dialog[open]'));
   close.refit = refit;
   tools();
 
@@ -1088,6 +1099,8 @@ async function changePin() {
 /* ───────── Copias ───────── */
 async function exportAll() {
   toast('Preparando la copia…');
+  let missing = 0;
+  for (const f of remoteMedia.values()) if (!await ensureMedia(f.appProperties.id)) missing++;
   const media = await db.all('media');
   const file = m => `fotos y videos/${m.id}.${(m.type.split('/')[1] || 'bin').replace(/[^a-z0-9].*/i, '')}`;
   const data = { app: 'el-viaje-de-diego', version: 1, sections: await db.all('sections'), pages: await db.all('pages'),
@@ -1096,7 +1109,7 @@ async function exportAll() {
   const url = URL.createObjectURL(blob);
   h('a', { href: url, download: `El viaje de Diego ${new Date().toLocaleDateString('sv')}.zip` }).click();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
-  toast('Copia lista en tus descargas.');
+  toast(missing ? `Copia lista, pero faltan ${missing} archivos que solo están en Drive.` : 'Copia lista en tus descargas.');
 }
 // Recuperar une la copia con lo que ya hay; nunca borra.
 async function importFile(f) {
@@ -1131,11 +1144,112 @@ async function settings() {
   menu('Ajustes', [
     [pinRec ? 'Cambiar PIN' : 'Poner PIN', changePin, 'seal'],
     pinRec && ['Bloquear ahora', lock, 'seal'],
+    drive.isOn() && ['Desconectar Drive', disconnectDrive, 'cloud'],
     ['Guardar una copia completa', () => exportAll().catch(fail), 'down'],
     ['Recuperar desde una copia', async () => { const [f] = await pickFiles('.zip,application/zip'); if (f) importFile(f).catch(fail); }, 'up'],
   ]).then(() => {});
   if (est) $('dialog[open] .list')?.after(h('p', { class: 'soft small' }, `Ocupa ${(est.usage / 1048576).toFixed(est.usage < 1e7 ? 1 : 0)} MB en este dispositivo.`));
 }
+
+/* ───────── Sincronizar con Drive ───────── */
+const SYNC = {
+  off: ['Conectar Drive', 'line'], login: ['Sincronizar', 'go'], busy: ['Sincronizando…', ''], ok: ['Sincronizado', ''],
+  offline: ['Sin internet', ''], error: ['Reintentar', 'line'],
+};
+let syncState = 'off', syncing = false, syncTimer = 0, frozen = false, remoteMedia = new Map();
+function syncBtn() {
+  const [label, cls] = SYNC[syncState];
+  const b = btn('cloud', label, syncTap, { short: true, class: cls + ' sync' });
+  b.title = label;
+  return b;
+}
+function setSync(s) {
+  syncState = s;
+  document.querySelectorAll('button.sync').forEach(b => b.replaceWith(syncBtn()));
+}
+async function syncTap() {
+  if (syncState === 'off') {
+    if (!await modal('Conectar Google Drive', [
+      h('p', {}, 'Tu cuaderno se guardará en una carpeta de tu Drive y se verá igual en todos tus dispositivos.'),
+      h('p', { class: 'soft small' }, 'La app solo puede ver los archivos que ella misma crea. Los videos ocupan espacio de tu Drive.')], { ok: 'Conectar' })) return;
+    return drive.login(false);
+  }
+  if (syncState === 'login') { await leave?.flush(); return drive.login(false); }
+  sync();
+}
+function scheduleSync(ms = 6000) {
+  if (!drive.isOn() || frozen) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(sync, ms);
+}
+async function sync() {
+  if (!drive.isOn() || frozen) return;
+  if (syncing) return scheduleSync();
+  if (!navigator.onLine) return setSync('offline');
+  if (!drive.ready()) return setSync('login');
+  syncing = true;
+  setSync('busy');
+  try {
+    await drive.rememberAccount();
+    const base = (await db.get('meta', 'syncBase'))?.base || {};
+    const r = await syncOnce({ S, db, drive, base, isBusy: id => leave?.id === id && leave.busy() });
+    remoteMedia = r.media;
+    const showing = leave ? r.changed.has(leave.id) : r.changed.size > 0;
+    if (showing && !$('dialog[open]') && !$('.card.drag')) render();
+    setSync('ok');
+    if (r.again) scheduleSync(15000);
+    // Las fotos se bajan de una vez para verlas sin internet; los videos, al abrir su página
+    for (const f of r.media.values()) if (!f.mimeType.startsWith('video/') && !frozen) await ensureMedia(f.appProperties.id);
+  } catch (e) {
+    console.error(e);
+    if (e instanceof drive.NeedLogin) setSync('login');
+    else if (e instanceof TypeError || !navigator.onLine) setSync('offline');
+    else { setSync('error'); toast(e.message); }
+  } finally { syncing = false; }
+}
+// Busca un archivo aquí y, si falta, en Drive
+const fetching = new Map();
+async function ensureMedia(id) {
+  const here = await db.get('media', id);
+  if (here || !drive.ready()) return here;
+  if (!fetching.has(id)) fetching.set(id, (async () => {
+    const f = remoteMedia.get(id);
+    if (!f) return null;
+    const blob = new Blob([await drive.getBlob(f)], { type: f.mimeType });
+    let view = null;
+    if (f.mimeType.startsWith('image/')) {
+      const bmp = await createImageBitmap(blob).catch(() => null);
+      if (bmp) { view = await lightView(blob, bmp); bmp.close(); }
+    }
+    const rec = { id, blob, view, type: f.mimeType, name: f.name, created: Date.now() };
+    await db.put('media', rec);
+    return rec;
+  })().catch(e => { console.error(e); return null; }).finally(() => fetching.delete(id)));
+  return fetching.get(id);
+}
+async function disconnectDrive() {
+  if (!await modal('¿Desconectar Drive?', h('p', {}, 'Tus páginas se quedan en este dispositivo y en tu Drive, pero dejarán de sincronizarse aquí.'), { ok: 'Desconectar' })) return;
+  drive.disconnect();
+  await db.del('meta', 'syncBase');
+  setSync('off');
+}
+// Una sola ventana a la vez, para que dos abiertas no se pisen los cambios
+const windows = new BroadcastChannel('el-viaje-de-diego');
+windows.onmessage = async () => {
+  if (frozen) return;
+  await leave?.flush();
+  frozen = true;
+  clearTimeout(syncTimer);
+  document.querySelectorAll('dialog[open]').forEach(d => d.close());
+  document.querySelectorAll('video').forEach(v => v.pause());
+  $('#app').hidden = true;
+  $('#lock').hidden = false;
+  $('#lock').replaceChildren(h('form', { onsubmit: e => { e.preventDefault(); location.reload(); } },
+    h('h1', {}, 'El viaje de Diego'), h('p', { class: 'soft' }, 'El cuaderno está abierto en otra ventana.'), h('button', { class: 'go' }, 'Usarlo aquí')));
+};
+addEventListener('online', () => scheduleSync(500));
+addEventListener('offline', () => drive.isOn() && setSync('offline'));
+setInterval(() => { if (!document.hidden && syncState === 'ok') sync(); }, 90000);
 
 /* ───────── Arranque ───────── */
 async function load() {
@@ -1149,10 +1263,11 @@ async function load() {
   }
   S.returned = (await db.get('meta', 'returned'))?.list || [];
 }
+let lastHash = null;
 let rendering = Promise.resolve();
 function render() {
   rendering = rendering.then(async () => {
-    const l = leave;
+    const l = leave, y = scrollY;
     leave = null;
     await l?.();
     seen.disconnect();
@@ -1161,28 +1276,36 @@ function render() {
     const page = kind === 'p' && S.pages.get(id), section = page ? sectionOf(page) : S.sections.get(id);
     let view;
     if (page && !page.trashedAt && section && !section.trashedAt) view = pageView(page);
-    else if (kind === 's' && section && !section.trashedAt) view = sectionView(section);
+    else if (kind === 's' && section && !section.trashedAt && coverOf(section.id)) view = sectionView(section);
     else if (kind === 'baul') view = chest();
     else view = home();
     $('#app').replaceChildren(view);
     leave?.refit();
-    scrollTo(0, 0);
+    scrollTo(0, lastHash === location.hash ? y : 0);
+    lastHash = location.hash;
   }).catch(fail);
   return rendering;
 }
 let hiddenAt = 0;
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { hiddenAt = Date.now(); leave?.flush(); }
-  else if (Date.now() - hiddenAt > 3 * 60000) lock();
+  if (document.hidden) { hiddenAt = Date.now(); Promise.resolve(leave?.flush()).then(() => scheduleSync(0)); }
+  else { if (Date.now() - hiddenAt > 3 * 60000 && !frozen) lock(); scheduleSync(300); }
 });
 addEventListener('pagehide', () => leave?.flush());
 
 (async () => {
+  const back = drive.finishLogin();
+  if (!back && await drive.canRenew()) return drive.login(true); // sale a Google y vuelve solo
+  windows.postMessage('abierto');
   await load();
+  if (drive.isOn()) syncState = drive.ready() ? 'busy' : navigator.onLine ? 'login' : 'offline';
+  if (back === 'scope') toast('Faltó marcar el permiso de Drive. Vuelve a conectar.');
+  else if (back === 'access_denied') toast('No se conectó Drive.');
   pinRec = await db.get('meta', 'pin');
   await lock();
   addEventListener('hashchange', render);
   await render();
+  scheduleSync(0);
   navigator.storage?.persist?.();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
 })().catch(fail);

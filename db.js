@@ -21,6 +21,7 @@ async function run(store, mode, fn) {
 }
 
 export const all = s => run(s, 'readonly', (o, set) => { o.getAll().onsuccess = e => set(e.target.result); });
+export const keys = s => run(s, 'readonly', (o, set) => { o.getAllKeys().onsuccess = e => set(e.target.result); });
 export const get = (s, id) => run(s, 'readonly', (o, set) => { o.get(id).onsuccess = e => set(e.target.result); });
 export const put = (s, v) => run(s, 'readwrite', o => { o.put(v); });
 export const del = (s, id) => run(s, 'readwrite', o => { o.delete(id); });
@@ -28,21 +29,24 @@ export const del = (s, id) => run(s, 'readwrite', o => { o.delete(id); });
 const unionNotes = (a = [], b = []) =>
   [...new Map([...a, ...b].map(n => [n.id, n])).values()].sort((x, y) => x.at - y.at);
 
-// Une dos versiones de la misma página. Lo sellado siempre gana.
+export const editedAt = p => p.edited ?? p.updated ?? 0;
+
+// Une dos versiones de la misma página. Lo sellado siempre gana (y entre dos sellos, el primero).
+// El contenido sale de la última que se escribió; el lugar, de la última que se movió.
 export function mergePage(local, inc) {
   if (!local) return inc;
-  const newer = (inc.updated || 0) > (local.updated || 0) ? inc : local;
-  let base = newer;
-  if (local.sealedAt) base = local;
-  else if (inc.sealedAt) base = inc;
+  let c = editedAt(inc) > editedAt(local) ? inc : local;
+  if (local.sealedAt && inc.sealedAt) c = inc.sealedAt < local.sealedAt ? inc : local;
+  else if (local.sealedAt) c = local;
+  else if (inc.sealedAt) c = inc;
+  const pos = (inc.updated || 0) > (local.updated || 0) ? inc : local;
   return {
-    ...base,
-    sectionId: newer.sectionId, order: newer.order, updated: newer.updated,
-    trashedAt: base.sealedAt ? null : base.trashedAt,
+    ...c, edited: editedAt(c),
+    sectionId: pos.sectionId, order: pos.order, updated: pos.updated,
+    trashedAt: c.sealedAt ? null : pos.trashedAt,
     notes: unionNotes(local.notes, inc.notes),
   };
 }
-
 export const savePage = page => run('pages', 'readwrite', o => {
   o.get(page.id).onsuccess = e => {
     const old = e.target.result;

@@ -1,6 +1,6 @@
 // Permite abrir el cuaderno sin internet. Solo guarda el programa y las letras, nunca tus páginas.
-const APP = 'app-v2', FONTS = 'fonts-v1';
-const FILES = ['./', 'app.css', 'app.js', 'db.js', 'zip.js', 'geo.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
+const APP = 'app-v3', FONTS = 'fonts-v1';
+const FILES = ['./', 'app.css', 'app.js', 'db.js', 'zip.js', 'geo.js', 'drive.js', 'sync.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(APP).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
